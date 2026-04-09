@@ -10,9 +10,15 @@ Author: Daylin Hart
 Date: January 2026
 """
 
+import argparse
+import logging
+import sys
+
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+
+logger = logging.getLogger(__name__)
 
 
 class NBAFeatureEngineer:
@@ -32,17 +38,21 @@ class NBAFeatureEngineer:
             game_data_path: Path to team_game_data.csv
             locations_path: Path to locations.csv
         """
-        print("Loading data...")
-        self.schedule = pd.read_csv(schedule_path, parse_dates=['gamedate'])
-        self.game_data = pd.read_csv(game_data_path, parse_dates=['gamedate'])
-        self.locations = pd.read_csv(locations_path)
-        
+        logger.info("Loading data...")
+        try:
+            self.schedule = pd.read_csv(schedule_path, parse_dates=['gamedate'])
+            self.game_data = pd.read_csv(game_data_path, parse_dates=['gamedate'])
+            self.locations = pd.read_csv(locations_path)
+        except FileNotFoundError as e:
+            logger.error(f"Data file not found: {e.filename}")
+            raise
+
         # Normalize location column names
         self._normalize_location_columns()
-        
-        print(f"Loaded {len(self.schedule)} schedule records")
-        print(f"Loaded {len(self.game_data)} game stat records")
-        print(f"Loaded {len(self.locations)} team locations")
+
+        logger.info(f"Loaded {len(self.schedule)} schedule records")
+        logger.info(f"Loaded {len(self.game_data)} game stat records")
+        logger.info(f"Loaded {len(self.locations)} team locations")
     
     def _normalize_location_columns(self):
         """Normalize latitude/longitude column names."""
@@ -64,38 +74,38 @@ class NBAFeatureEngineer:
         Returns:
             DataFrame with features and target variable
         """
-        print("\n" + "="*60)
-        print("BUILDING FEATURES")
-        print("="*60)
+        logger.info("\n" + "="*60)
+        logger.info("BUILDING FEATURES")
+        logger.info("="*60)
         
         # Filter seasons if specified
         df = self.schedule.copy()
         if seasons:
             df = df[df['season'].isin(seasons)]
         
-        print(f"\nProcessing {len(df)} games from seasons: {sorted(df['season'].unique())}")
+        logger.info(f"\nProcessing {len(df)} games from seasons: {sorted(df['season'].unique())}")
         
         # Step 1: Schedule features
-        print("\n[1/4] Calculating schedule features...")
+        logger.info("\n[1/4] Calculating schedule features...")
         df = self._add_schedule_features(df)
         
         # Step 2: Performance features
-        print("[2/4] Calculating team performance features...")
+        logger.info("[2/4] Calculating team performance features...")
         df = self._add_performance_features(df)
         
         # Step 3: Opponent features
-        print("[3/4] Calculating opponent features...")
+        logger.info("[3/4] Calculating opponent features...")
         df = self._add_opponent_features(df)
         
         # Step 4: Context features
-        print("[4/4] Adding context features...")
+        logger.info("[4/4] Adding context features...")
         df = self._add_context_features(df)
         
         # Drop rows with missing features (first few games of each team's season)
         initial_rows = len(df)
         df = df.dropna()
-        print(f"\nDropped {initial_rows - len(df)} rows with missing values")
-        print(f"Final dataset: {len(df)} games with {len(df.columns)} features")
+        logger.info(f"\nDropped {initial_rows - len(df)} rows with missing values")
+        logger.info(f"Final dataset: {len(df)} games with {len(df.columns)} features")
         
         return df
     
@@ -121,9 +131,9 @@ class NBAFeatureEngineer:
         df['season_start'] = df.groupby(['team', 'season'])['gamedate'].transform('min')
         df['days_since_season_start'] = (df['gamedate'] - df['season_start']).dt.days
         
-        print(f"   ✓ Rest days: mean={df['rest_days'].mean():.1f}, max={df['rest_days'].max()}")
-        print(f"   ✓ Back-to-backs: {df['is_back_to_back'].sum()} games ({df['is_back_to_back'].mean()*100:.1f}%)")
-        print(f"   ✓ Travel distance: mean={df['travel_miles'].mean():.0f} miles")
+        logger.info(f"   ✓ Rest days: mean={df['rest_days'].mean():.1f}, max={df['rest_days'].max()}")
+        logger.info(f"   ✓ Back-to-backs: {df['is_back_to_back'].sum()} games ({df['is_back_to_back'].mean()*100:.1f}%)")
+        logger.info(f"   ✓ Travel distance: mean={df['travel_miles'].mean():.0f} miles")
         
         return df
     
@@ -175,24 +185,16 @@ class NBAFeatureEngineer:
         return 2 * R * np.arcsin(np.sqrt(a))
     
     def _calculate_4in6_indicator(self, df):
-        """Flag games that are part of a 4-in-6 stretch."""
+        """Flag games that are part of a 4-in-6 stretch (vectorized)."""
         df = df.sort_values(['team', 'gamedate']).reset_index(drop=True)
-        
-        df['is_4in6'] = 0
-        for idx, row in df.iterrows():
-            window_start = row['gamedate'] - timedelta(days=5)
-            window_end = row['gamedate']
-            
-            games_in_window = df[
-                (df['team'] == row['team']) &
-                (df['gamedate'] >= window_start) &
-                (df['gamedate'] <= window_end)
-            ]
-            
-            if len(games_in_window) >= 4:
-                df.loc[idx, 'is_4in6'] = 1
-        
-        print(f"   ✓ 4-in-6 stretches: {df['is_4in6'].sum()} games ({df['is_4in6'].mean()*100:.1f}%)")
+
+        # Use a 6-day rolling window to count games per team
+        df = df.set_index('gamedate')
+        games_in_window = df.groupby('team').rolling('6D').size().reset_index(name='games_in_6d')
+        df = df.reset_index()
+        df['is_4in6'] = (games_in_window['games_in_6d'] >= 4).astype(int)
+
+        logger.info(f"   ✓ 4-in-6 stretches: {df['is_4in6'].sum()} games ({df['is_4in6'].mean()*100:.1f}%)")
         return df
     
     def _add_performance_features(self, df):
@@ -208,20 +210,22 @@ class NBAFeatureEngineer:
         # Calculate offensive rating (points per 100 possessions)
         df['off_rating'] = (df['points'] / df['possessions']) * 100
         
-        # Rolling averages (last 5 games)
-        df = df.sort_values(['team', 'gamedate'])
-        df['rolling_win_pct_5'] = df.groupby('team')['win'].transform(
+        # Rolling averages (last 5 games), grouped by team AND season to
+        # prevent stats from bleeding across season boundaries
+        df = df.sort_values(['team', 'season', 'gamedate'])
+        group = ['team', 'season']
+        df['rolling_win_pct_5'] = df.groupby(group)['win'].transform(
             lambda x: x.rolling(5, min_periods=1).mean()
         )
-        df['rolling_off_rating_5'] = df.groupby('team')['off_rating'].transform(
+        df['rolling_off_rating_5'] = df.groupby(group)['off_rating'].transform(
             lambda x: x.rolling(5, min_periods=1).mean()
         )
-        
+
         # Shift by 1 to avoid data leakage (don't include current game)
-        df['rolling_win_pct_5'] = df.groupby('team')['rolling_win_pct_5'].shift(1)
-        df['rolling_off_rating_5'] = df.groupby('team')['rolling_off_rating_5'].shift(1)
+        df['rolling_win_pct_5'] = df.groupby(group)['rolling_win_pct_5'].shift(1)
+        df['rolling_off_rating_5'] = df.groupby(group)['rolling_off_rating_5'].shift(1)
         
-        print(f"   ✓ Added rolling performance metrics (5-game windows)")
+        logger.info("   ✓ Added rolling performance metrics (5-game windows)")
         return df
     
     def _add_opponent_features(self, df):
@@ -248,7 +252,7 @@ class NBAFeatureEngineer:
         # Rest advantage
         df['rest_advantage'] = df['rest_days'] - df['opp_rest_days']
         
-        print(f"   ✓ Added opponent features and rest advantage")
+        logger.info("   ✓ Added opponent features and rest advantage")
         return df
     
     def _add_context_features(self, df):
@@ -256,31 +260,36 @@ class NBAFeatureEngineer:
         df['month'] = df['gamedate'].dt.month
         df['day_of_week'] = df['gamedate'].dt.dayofweek
         
-        print(f"   ✓ Added temporal context features")
+        logger.info("   ✓ Added temporal context features")
         return df
 
 
-# Example usage
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    parser = argparse.ArgumentParser(description="NBA Feature Engineering Pipeline")
+    parser.add_argument("--schedule", default="data/schedule.csv", help="Path to schedule CSV")
+    parser.add_argument("--game-data", default="data/team_game_data.csv", help="Path to game data CSV")
+    parser.add_argument("--locations", default="data/locations.csv", help="Path to locations CSV")
+    parser.add_argument("--output", default="data/nba_features_dataset.csv", help="Output path for features CSV")
+    args = parser.parse_args()
+
     engineer = NBAFeatureEngineer(
-        schedule_path="/mnt/user-data/uploads/schedule.csv",
-        game_data_path="/mnt/user-data/uploads/team_game_data.csv",
-        locations_path="/mnt/user-data/uploads/locations.csv"
+        schedule_path=args.schedule,
+        game_data_path=args.game_data,
+        locations_path=args.locations,
     )
-    
-    # Build features for all seasons
+
     features_df = engineer.build_features()
-    
-    print("\n" + "="*60)
-    print("FEATURE SUMMARY")
-    print("="*60)
-    print(f"Total games: {len(features_df)}")
-    print(f"Total features: {len(features_df.columns)}")
-    print(f"\nFeature columns:")
+
+    logger.info("\n" + "="*60)
+    logger.info("FEATURE SUMMARY")
+    logger.info("="*60)
+    logger.info(f"Total games: {len(features_df)}")
+    logger.info(f"Total features: {len(features_df.columns)}")
+    logger.info("\nFeature columns:")
     for col in sorted(features_df.columns):
-        print(f"  - {col}")
-    
-    # Save to file
-    output_path = "/home/claude/nba_features_dataset.csv"
-    features_df.to_csv(output_path, index=False)
-    print(f"\n✓ Saved features to: {output_path}")
+        logger.info(f"  - {col}")
+
+    features_df.to_csv(args.output, index=False)
+    logger.info(f"\n✓ Saved features to: {args.output}")
